@@ -5,7 +5,7 @@
 //! JSON-Lines tooling. Each record has the following schema:
 //!
 //! ````text
-//! {"conversation_id":"<uuid>","ts":<unix_seconds>,"text":"<message>"}
+//! {"conversation_id":"<uuid>","ts":<unix_seconds>,"text":"<message>","cwd":"/path/to/dir"}
 //! ````
 //!
 //! To minimise the chance of interleaved writes when multiple processes are
@@ -25,6 +25,7 @@ use std::io::Result;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -33,7 +34,6 @@ use serde::Serialize;
 
 use std::time::Duration;
 use tokio::fs;
-use tokio::io::AsyncReadExt;
 
 use crate::config::Config;
 use crate::config::types::HistoryPersistence;
@@ -58,6 +58,8 @@ pub struct HistoryEntry {
     pub session_id: String,
     pub ts: u64,
     pub text: String,
+    #[serde(default)]
+    pub cwd: String,
 }
 
 fn history_filepath(config: &Config) -> PathBuf {
@@ -81,7 +83,7 @@ fn history_filepath(config: &Config) -> PathBuf {
 /// Returns an I/O error if the history file cannot be opened/created, the
 /// system clock is before the Unix epoch, or the exclusive lock cannot be
 /// acquired after [`MAX_RETRIES`] attempts.
-pub async fn append_entry(text: &str, conversation_id: &ThreadId, config: &Config) -> Result<()> {
+pub async fn append_entry(text: &str, conversation_id: &ThreadId, cwd: &Path, config: &Config) -> Result<()> {
     match config.history.persistence {
         HistoryPersistence::SaveAll => {
             // Save everything: proceed.
@@ -111,6 +113,7 @@ pub async fn append_entry(text: &str, conversation_id: &ThreadId, config: &Confi
         session_id: conversation_id.to_string(),
         ts,
         text: text.to_string(),
+        cwd: cwd.to_string_lossy().to_string(),
     };
     let mut line = serde_json::to_string(&entry)
         .map_err(|e| std::io::Error::other(format!("failed to serialise history entry: {e}")))?;
@@ -252,18 +255,53 @@ fn trim_target_bytes(max_bytes: u64, newest_entry_len: u64) -> u64 {
 }
 
 /// Asynchronously fetch the history file's *identifier* and current entry count.
+/// Only entries whose `cwd` matches the given directory (or legacy entries with
+/// empty cwd) are counted.
 ///
 /// The identifier is the file's inode on Unix or creation time on Windows.
-/// The entry count is derived by counting newline bytes in the file. Returns
-/// `(0, 0)` when the file does not exist or its metadata cannot be read. If
-/// metadata succeeds but the file cannot be opened or scanned, returns
+/// Returns `(0, 0)` when the file does not exist or its metadata cannot be
+/// read. If metadata succeeds but the file cannot be opened or scanned, returns
 /// `(log_id, 0)` so callers can still detect that a history file exists.
-pub async fn history_metadata(config: &Config) -> (u64, usize) {
+pub async fn history_metadata(config: &Config, cwd: &Path) -> (u64, usize) {
     let path = history_filepath(config);
-    history_metadata_for_file(&path).await
+    let log_id = match fs::metadata(&path).await {
+        Ok(metadata) => history_log_id(&metadata).unwrap_or(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0),
+        Err(_) => return (0, 0),
+    };
+
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let count = tokio::task::spawn_blocking(move || {
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(_) => return 0,
+        };
+
+        // Count without holding a lock so concurrent writers are not blocked.
+        let reader = BufReader::new(file);
+        let mut count = 0usize;
+        for line_res in reader.lines() {
+            let line = match line_res {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            match serde_json::from_str::<HistoryEntry>(&line) {
+                Ok(entry) if entry.cwd.is_empty() || entry.cwd == cwd_str => {
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        count
+    })
+    .await
+    .unwrap_or(0);
+
+    (log_id, count)
 }
 
-/// Look up a single history entry by file identity and zero-based offset.
+/// Look up a single history entry by file identity and zero-based offset
+/// among entries matching `cwd` (or having empty cwd for legacy records).
 ///
 /// Returns `Some(entry)` when the current history file's identifier (inode on
 /// Unix, creation time on Windows) matches `log_id` **and** a valid JSON
@@ -273,9 +311,9 @@ pub async fn history_metadata(config: &Config) -> (u64, usize) {
 /// This function is synchronous because it acquires a shared advisory file lock
 /// via `File::try_lock_shared`. Callers on an async runtime should wrap it in
 /// `spawn_blocking`.
-pub fn lookup(log_id: u64, offset: usize, config: &Config) -> Option<HistoryEntry> {
+pub fn lookup(log_id: u64, offset: usize, cwd: &Path, config: &Config) -> Option<HistoryEntry> {
     let path = history_filepath(config);
-    lookup_history_entry(&path, log_id, offset)
+    lookup_history_entry(&path, log_id, offset, cwd)
 }
 
 /// On Unix systems, ensure the file permissions are `0o600` (rw-------). If the
@@ -300,39 +338,60 @@ async fn ensure_owner_only_permissions(_file: &File) -> Result<()> {
     Ok(())
 }
 
-async fn history_metadata_for_file(path: &Path) -> (u64, usize) {
-    let log_id = match fs::metadata(path).await {
-        Ok(metadata) => history_log_id(&metadata).unwrap_or(0),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0),
-        Err(_) => return (0, 0),
-    };
-
-    // Open the file.
-    let mut file = match fs::File::open(path).await {
-        Ok(f) => f,
-        Err(_) => return (log_id, 0),
-    };
-
-    // Count newline bytes.
-    let mut buf = [0u8; 8192];
-    let mut count = 0usize;
-    loop {
-        match file.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                count += buf[..n].iter().filter(|&&b| b == b'\n').count();
+/// Iterate entries whose `cwd` matches `cwd_str` (or is empty) under a shared
+/// lock, calling `visitor` for each. Returns the break value on early exit.
+fn scan_matching_entries<T>(
+    file: &File,
+    cwd_str: &str,
+    mut visitor: impl FnMut(HistoryEntry) -> ControlFlow<T>,
+) -> Option<T> {
+    for _ in 0..MAX_RETRIES {
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let reader = BufReader::new(file);
+                for line_res in reader.lines() {
+                    let line = match line_res {
+                        Ok(l) => l,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to read history line");
+                            continue;
+                        }
+                    };
+                    match serde_json::from_str::<HistoryEntry>(&line) {
+                        Ok(entry) if entry.cwd.is_empty() || entry.cwd == cwd_str => {
+                            if let ControlFlow::Break(val) = visitor(entry) {
+                                return Some(val);
+                            }
+                        }
+                        Ok(_) => {
+                            // Different cwd — skip.
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to parse history entry");
+                        }
+                    }
+                }
+                return None;
             }
-            Err(_) => return (log_id, 0),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(RETRY_SLEEP);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to acquire shared lock on history file");
+                return None;
+            }
         }
     }
-
-    (log_id, count)
+    tracing::warn!("could not acquire shared lock on history file after retries");
+    None
 }
 
-fn lookup_history_entry(path: &Path, log_id: u64, offset: usize) -> Option<HistoryEntry> {
-    use std::io::BufRead;
-    use std::io::BufReader;
-
+fn lookup_history_entry(
+    path: &Path,
+    log_id: u64,
+    offset: usize,
+    cwd: &Path,
+) -> Option<HistoryEntry> {
     let file: File = match OpenOptions::new().read(true).open(path) {
         Ok(f) => f,
         Err(e) => {
@@ -355,47 +414,16 @@ fn lookup_history_entry(path: &Path, log_id: u64, offset: usize) -> Option<Histo
         return None;
     }
 
-    // Open & lock file for reading using a shared lock.
-    // Retry a few times to avoid indefinite blocking.
-    for _ in 0..MAX_RETRIES {
-        let lock_result = file.try_lock_shared();
-
-        match lock_result {
-            Ok(()) => {
-                let reader = BufReader::new(&file);
-                for (idx, line_res) in reader.lines().enumerate() {
-                    let line = match line_res {
-                        Ok(l) => l,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "failed to read line from history file");
-                            return None;
-                        }
-                    };
-
-                    if idx == offset {
-                        match serde_json::from_str::<HistoryEntry>(&line) {
-                            Ok(entry) => return Some(entry),
-                            Err(e) => {
-                                tracing::warn!(error = %e, "failed to parse history entry");
-                                return None;
-                            }
-                        }
-                    }
-                }
-                // Not found at requested offset.
-                return None;
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                std::thread::sleep(RETRY_SLEEP);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to acquire shared lock on history file");
-                return None;
-            }
+    let cwd_str = cwd.to_string_lossy();
+    let mut match_idx = 0usize;
+    scan_matching_entries(&file, &cwd_str, |entry| {
+        if match_idx == offset {
+            ControlFlow::Break(entry)
+        } else {
+            match_idx += 1;
+            ControlFlow::Continue(())
         }
-    }
-
-    None
+    })
 }
 
 #[cfg(unix)]

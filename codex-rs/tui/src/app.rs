@@ -1999,9 +1999,10 @@ impl App {
             AppCommandView::Other(Op::AddToHistory { text }) => {
                 let text = text.clone();
                 let config = self.chat_widget.config_ref().clone();
+                let cwd = config.cwd.to_path_buf();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        message_history::append_entry(&text, &thread_id, &config).await
+                        message_history::append_entry(&text, &thread_id, &cwd, &config).await
                     {
                         tracing::warn!(
                             thread_id = %thread_id,
@@ -2016,10 +2017,11 @@ impl App {
                 let offset = *offset;
                 let log_id = *log_id;
                 let config = self.chat_widget.config_ref().clone();
+                let cwd = config.cwd.to_path_buf();
                 let app_event_tx = self.app_event_tx.clone();
                 tokio::spawn(async move {
                     let entry_opt = tokio::task::spawn_blocking(move || {
-                        message_history::lookup(log_id, offset, &config)
+                        message_history::lookup(log_id, offset, &cwd, &config)
                     })
                     .await
                     .unwrap_or_else(|err| {

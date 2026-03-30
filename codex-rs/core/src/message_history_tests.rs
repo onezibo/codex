@@ -4,6 +4,7 @@ use codex_protocol::ThreadId;
 use pretty_assertions::assert_eq;
 use std::fs::File;
 use std::io::Write;
+use std::path::Path;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -16,11 +17,13 @@ async fn lookup_reads_history_entries() {
             session_id: "first-session".to_string(),
             ts: 1,
             text: "first".to_string(),
+            cwd: String::new(),
         },
         HistoryEntry {
             session_id: "second-session".to_string(),
             ts: 2,
             text: "second".to_string(),
+            cwd: String::new(),
         },
     ];
 
@@ -34,10 +37,10 @@ async fn lookup_reads_history_entries() {
         .expect("write history entry");
     }
 
-    let (log_id, count) = history_metadata_for_file(&history_path).await;
-    assert_eq!(count, entries.len());
+    let metadata = std::fs::metadata(&history_path).expect("read metadata");
+    let log_id = history_log_id(&metadata).expect("get log id");
 
-    let second_entry = lookup_history_entry(&history_path, log_id, /*offset*/ 1)
+    let second_entry = lookup_history_entry(&history_path, log_id, /*offset*/ 1, Path::new("/any"))
         .expect("fetch second history entry");
     assert_eq!(second_entry, entries[1]);
 }
@@ -51,11 +54,13 @@ async fn lookup_uses_stable_log_id_after_appends() {
         session_id: "first-session".to_string(),
         ts: 1,
         text: "first".to_string(),
+        cwd: String::new(),
     };
     let appended = HistoryEntry {
         session_id: "second-session".to_string(),
         ts: 2,
         text: "second".to_string(),
+        cwd: String::new(),
     };
 
     let mut file = File::create(&history_path).expect("create history file");
@@ -66,8 +71,8 @@ async fn lookup_uses_stable_log_id_after_appends() {
     )
     .expect("write initial entry");
 
-    let (log_id, count) = history_metadata_for_file(&history_path).await;
-    assert_eq!(count, 1);
+    let metadata = std::fs::metadata(&history_path).expect("read metadata");
+    let log_id = history_log_id(&metadata).expect("get log id");
 
     let mut append = std::fs::OpenOptions::new()
         .append(true)
@@ -80,7 +85,7 @@ async fn lookup_uses_stable_log_id_after_appends() {
     )
     .expect("append history entry");
 
-    let fetched = lookup_history_entry(&history_path, log_id, /*offset*/ 1)
+    let fetched = lookup_history_entry(&history_path, log_id, /*offset*/ 1, Path::new("/any"))
         .expect("lookup appended history entry");
     assert_eq!(fetched, appended);
 }
@@ -102,7 +107,7 @@ async fn append_entry_trims_history_when_beyond_max_bytes() {
 
     let history_path = codex_home.path().join("history.jsonl");
 
-    append_entry(&entry_one, &conversation_id, &config)
+    append_entry(&entry_one, &conversation_id, Path::new("/test/project"), &config)
         .await
         .expect("write first entry");
 
@@ -112,7 +117,7 @@ async fn append_entry_trims_history_when_beyond_max_bytes() {
     config.history.max_bytes =
         Some(usize::try_from(limit_bytes).expect("limit should fit into usize"));
 
-    append_entry(&entry_two, &conversation_id, &config)
+    append_entry(&entry_two, &conversation_id, Path::new("/test/project"), &config)
         .await
         .expect("write second entry");
 
@@ -149,13 +154,13 @@ async fn append_entry_trims_history_to_soft_cap() {
 
     let history_path = codex_home.path().join("history.jsonl");
 
-    append_entry(&short_entry, &conversation_id, &config)
+    append_entry(&short_entry, &conversation_id, Path::new("/test/project"), &config)
         .await
         .expect("write first entry");
 
     let short_entry_len = std::fs::metadata(&history_path).expect("metadata").len();
 
-    append_entry(&long_entry, &conversation_id, &config)
+    append_entry(&long_entry, &conversation_id, Path::new("/test/project"), &config)
         .await
         .expect("write second entry");
 
@@ -170,7 +175,7 @@ async fn append_entry_trims_history_to_soft_cap() {
             .expect("max bytes should fit into usize"),
     );
 
-    append_entry(&long_entry, &conversation_id, &config)
+    append_entry(&long_entry, &conversation_id, Path::new("/test/project"), &config)
         .await
         .expect("write third entry");
 
@@ -208,4 +213,84 @@ async fn append_entry_trims_history_to_soft_cap() {
 
     assert_eq!(pruned_len, long_entry_len);
     assert!(pruned_len <= soft_cap_bytes.max(long_entry_len));
+}
+
+#[tokio::test]
+async fn cwd_filtering_for_metadata_and_lookup() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let history_path = temp_dir.path().join(HISTORY_FILENAME);
+
+    let entries_json = [
+        r#"{"session_id":"s1","ts":1,"text":"a1","cwd":"/project-a"}"#,
+        r#"{"session_id":"s2","ts":2,"text":"b1","cwd":"/project-b"}"#,
+        r#"{"session_id":"s1","ts":3,"text":"a2","cwd":"/project-a"}"#,
+        r#"{"session_id":"s3","ts":4,"text":"legacy"}"#,
+    ];
+
+    let mut file = File::create(&history_path).expect("create history file");
+    for line in &entries_json {
+        writeln!(file, "{line}").expect("write");
+    }
+    drop(file);
+
+    let config = ConfigBuilder::default()
+        .codex_home(temp_dir.path().to_path_buf())
+        .build()
+        .await
+        .expect("load config");
+
+    let (_log_id, count) = history_metadata(&config, Path::new("/project-a")).await;
+    assert_eq!(count, 3);
+    let (_, count) = history_metadata(&config, Path::new("/project-b")).await;
+    assert_eq!(count, 2);
+    let (_, count) = history_metadata(&config, Path::new("/project-c")).await;
+    assert_eq!(count, 1);
+
+    let metadata = std::fs::metadata(&history_path).expect("read metadata");
+    let log_id = history_log_id(&metadata).expect("get log id");
+
+    let e = lookup(log_id, 0, Path::new("/project-a"), &config).unwrap();
+    assert_eq!(e.text, "a1");
+    let e = lookup(log_id, 1, Path::new("/project-a"), &config).unwrap();
+    assert_eq!(e.text, "a2");
+    let e = lookup(log_id, 2, Path::new("/project-a"), &config).unwrap();
+    assert_eq!(e.text, "legacy");
+    assert!(lookup(log_id, 3, Path::new("/project-a"), &config).is_none());
+
+    let e = lookup(log_id, 0, Path::new("/project-b"), &config).unwrap();
+    assert_eq!(e.text, "b1");
+    let e = lookup(log_id, 1, Path::new("/project-b"), &config).unwrap();
+    assert_eq!(e.text, "legacy");
+}
+
+#[tokio::test]
+async fn append_entry_records_provided_cwd() {
+    let codex_home = TempDir::new().expect("create temp dir");
+    let config = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .build()
+        .await
+        .expect("load config");
+
+    let conversation_id = ThreadId::new();
+
+    let explicit_cwd = Path::new("/updated/project/dir");
+    append_entry("hello", &conversation_id, explicit_cwd, &config)
+        .await
+        .expect("append should succeed");
+
+    let history_path = codex_home.path().join(HISTORY_FILENAME);
+    let contents = std::fs::read_to_string(&history_path).expect("read history");
+    let entry: HistoryEntry =
+        serde_json::from_str(contents.lines().next().expect("at least one line"))
+            .expect("parse entry");
+
+    assert_eq!(entry.cwd, "/updated/project/dir");
+    assert_eq!(entry.text, "hello");
+
+    let metadata = std::fs::metadata(&history_path).expect("read metadata");
+    let log_id = history_log_id(&metadata).expect("get log id");
+
+    assert!(lookup(log_id, 0, explicit_cwd, &config).is_some());
+    assert!(lookup(log_id, 0, Path::new("/some/other/dir"), &config).is_none());
 }

@@ -1041,7 +1041,7 @@ async fn thread_session_state_from_thread_response(
 ) -> Result<ThreadSessionState, String> {
     let thread_id = ThreadId::from_string(thread_id)
         .map_err(|err| format!("thread id `{thread_id}` is invalid: {err}"))?;
-    let (history_log_id, history_entry_count) = message_history::history_metadata(config).await;
+    let (history_log_id, history_entry_count) = message_history::history_metadata(config, &cwd).await;
     let history_entry_count = u64::try_from(history_entry_count).unwrap_or(u64::MAX);
 
     Ok(ThreadSessionState {
@@ -1119,6 +1119,7 @@ mod tests {
     use codex_app_server_protocol::TurnStatus;
     use codex_core::config::ConfigBuilder;
     use pretty_assertions::assert_eq;
+    use std::path::Path;
     use tempfile::TempDir;
 
     async fn build_config(temp_dir: &TempDir) -> Config {
@@ -1225,10 +1226,14 @@ mod tests {
         let config = build_config(&temp_dir).await;
         let thread_id = ThreadId::new();
 
-        message_history::append_entry("older", &thread_id, &config)
+        message_history::append_entry("older", &thread_id, Path::new("/tmp/project"), &config)
             .await
             .expect("history append should succeed");
-        message_history::append_entry("newer", &thread_id, &config)
+        message_history::append_entry("newer", &thread_id, Path::new("/tmp/project"), &config)
+            .await
+            .expect("history append should succeed");
+        // This entry is from a different directory and should not be counted.
+        message_history::append_entry("other", &thread_id, Path::new("/other/dir"), &config)
             .await
             .expect("history append should succeed");
 

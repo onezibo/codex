@@ -1321,6 +1321,10 @@ impl Session {
         state.session_configuration.codex_home().clone()
     }
 
+    pub(crate) async fn cwd(&self) -> AbsolutePathBuf {
+        self.state.lock().await.session_configuration.cwd.clone()
+    }
+
     pub(crate) fn subscribe_out_of_band_elicitation_pause_state(&self) -> watch::Receiver<bool> {
         self.out_of_band_elicitation_paused.subscribe()
     }
@@ -1558,7 +1562,7 @@ impl Session {
             if is_subagent {
                 (0, 0)
             } else {
-                crate::message_history::history_metadata(&config).await
+                crate::message_history::history_metadata(&config, session_configuration.cwd.as_path()).await
             }
         }
         .instrument(info_span!(
@@ -4862,9 +4866,10 @@ mod handlers {
 
     pub async fn add_to_history(sess: &Arc<Session>, config: &Arc<Config>, text: String) {
         let id = sess.conversation_id;
+        let cwd = sess.cwd().await.to_path_buf();
         let config = Arc::clone(config);
         tokio::spawn(async move {
-            if let Err(e) = crate::message_history::append_entry(&text, &id, &config).await {
+            if let Err(e) = crate::message_history::append_entry(&text, &id, &cwd, &config).await {
                 warn!("failed to append to message history: {e}");
             }
         });
@@ -4879,11 +4884,12 @@ mod handlers {
     ) {
         let config = Arc::clone(config);
         let sess_clone = Arc::clone(sess);
+        let cwd = sess.cwd().await.to_path_buf();
 
         tokio::spawn(async move {
             // Run lookup in blocking thread because it does file IO + locking.
             let entry_opt = tokio::task::spawn_blocking(move || {
-                crate::message_history::lookup(log_id, offset, &config)
+                crate::message_history::lookup(log_id, offset, &cwd, &config)
             })
             .await
             .unwrap_or(None);
